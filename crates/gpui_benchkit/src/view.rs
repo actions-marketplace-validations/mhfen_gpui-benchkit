@@ -1,0 +1,409 @@
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+
+use gpui::randomized_element_tree::PrimitiveCounts;
+use gpui::{px, size, App, BenchAppContext, Context, Render, Window};
+
+use crate::check::{Cadence, CheckError};
+use crate::clock::VirtualClock;
+use crate::exclude::Excluded;
+use crate::record::{
+    check_component, mark_failed, mark_failed_in, record, run_marker, ScenarioRecord,
+};
+
+#[derive(Debug, Clone)]
+pub struct ScenarioSpec {
+    pub group: &'static str,
+    pub name: String,
+    pub frame_hz: u32,
+    pub window: (f32, f32),
+    pub warmup_frames: u32,
+    cadence: Option<(f32, f32)>,
+}
+
+impl ScenarioSpec {
+    /// `group` must equal the `group` of the `#[gpui::bench]` attribute and `name` the `Display` of the
+    /// input, or `report` cannot find criterion's data. Panics on names criterion rewrites (`/`, `..`,
+    /// `?"*<>:|^`, over 64 bytes). Seeded inputs (`input/seed-N`) are unsupported.
+    pub fn new(group: &'static str, name: impl Into<String>) -> Self {
+        let name = name.into();
+        if let Err(e) = check_component("group", group).and(check_component("scenario", &name)) {
+            panic!("ScenarioSpec::new: {e}");
+        }
+        Self {
+            group,
+            name,
+            frame_hz: 60,
+            window: (1280., 720.),
+            warmup_frames: 300,
+            cadence: None,
+        }
+    }
+
+    /// Declares that the app pushes updates `expected_per_frame` times per frame, within a relative
+    /// `tolerance`. Feed the app's update tick to `Frame::tick`; `report` refuses a declared cadence
+    /// that was never proven over at least `ceil(1 / tolerance)` push intervals.
+    pub fn cadence(mut self, expected_per_frame: f32, tolerance: f32) -> Self {
+        self.cadence = Some((expected_per_frame, tolerance));
+        self
+    }
+}
+
+pub struct Frame<'a> {
+    pub clock: &'a VirtualClock,
+    pub exclude: &'a Excluded,
+    pub index: u64,
+    cadence: Option<&'a RefCell<Cadence>>,
+}
+
+impl Frame<'_> {
+    /// Records the app's update tick. Only measured frames count; warmup ticks are ignored.
+    pub fn tick(&self, tick: u64) {
+        if let Some(cadence) = self.cadence {
+            cadence.borrow_mut().observe(tick, self.index);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    Pre,
+    Post,
+}
+
+/// What `validate` sees: the scene, when it was taken, and the live app.
+pub struct Validation<'a> {
+    pub stats: &'a SceneStats,
+    pub phase: Phase,
+    pub window: &'a Window,
+    pub cx: &'a App,
+    /// The cadence observed so far in this invocation; `None` when none was declared.
+    pub cadence: Option<&'a Cadence>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SceneStats {
+    pub primitives: BTreeMap<&'static str, u64>,
+    pub total: u64,
+}
+
+impl From<PrimitiveCounts> for SceneStats {
+    fn from(c: PrimitiveCounts) -> Self {
+        let primitives: BTreeMap<&'static str, u64> = [
+            ("quads", c.quads),
+            ("shadows", c.shadows),
+            ("paths", c.paths),
+            ("underlines", c.underlines),
+            ("monochrome_sprites", c.monochrome_sprites),
+            ("subpixel_sprites", c.subpixel_sprites),
+            ("polychrome_sprites", c.polychrome_sprites),
+            ("surfaces", c.surfaces),
+            ("native_views", c.native_views),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k, v as u64))
+        .collect();
+        let total = primitives.values().sum();
+        Self { primitives, total }
+    }
+}
+
+/// Marks the scenario failed on disk and builds the error to panic with.
+fn fail_in(
+    target: Option<&std::path::Path>,
+    spec: &ScenarioSpec,
+    check: &'static str,
+    detail: String,
+) -> CheckError {
+    let marked = match target {
+        Some(t) => record_in_failed(t, spec, check, &detail),
+        None => mark_failed(spec.group, &spec.name, check, &detail).map(|_| ()),
+    };
+    let detail = match marked {
+        Ok(()) => detail,
+        Err(e) => format!("{detail} (also could not mark side file failed: {e})"),
+    };
+    CheckError {
+        scenario: format!("{}/{}", spec.group, spec.name),
+        check,
+        detail,
+    }
+}
+
+fn record_in_failed(
+    target: &std::path::Path,
+    spec: &ScenarioSpec,
+    check: &str,
+    detail: &str,
+) -> std::io::Result<()> {
+    mark_failed_in(target, spec.group, &spec.name, check, detail).map(|_| ())
+}
+
+fn fail(spec: &ScenarioSpec, check: &'static str, detail: String) -> ! {
+    panic!("{}", fail_in(None, spec, check, detail));
+}
+
+/// Mirrors criterion: only `cargo bench` passes `--bench`, so its absence (`cargo test --benches`) or
+/// an explicit `--test` means test mode.
+fn is_test_mode(args: impl IntoIterator<Item = String>) -> bool {
+    let args: Vec<String> = args.into_iter().collect();
+    args.iter().any(|a| a == "--test") || !args.iter().any(|a| a == "--bench")
+}
+
+/// Builds the view, warms it up, validates the scene, measures, validates again, then records.
+/// A scene with no primitives always fails. In test mode (see `is_test_mode`) only the
+/// pre-validation runs and nothing is recorded; a failed pre-validation still marks the side file
+/// failed so `report` refuses the broken scenario.
+pub fn bench_view<V: Render + 'static>(
+    cx: &mut BenchAppContext,
+    spec: &ScenarioSpec,
+    build: impl FnOnce(&VirtualClock, &mut Window, &mut Context<V>) -> V,
+    mut frame: impl FnMut(&mut V, &Frame, &mut Window, &mut Context<V>),
+    validate: impl Fn(&V, &Validation) -> Result<(), String>,
+) {
+    let clock = VirtualClock::new(spec.frame_hz);
+    let exclude = Excluded::new();
+    let cadence = spec
+        .cadence
+        .map(|(expected, tolerance)| RefCell::new(Cadence::new(expected, tolerance)));
+    let mut window = cx.add_empty_window();
+    window.simulate_resize(size(px(spec.window.0), px(spec.window.1)));
+    let view = window.update(|window, cx| window.replace_root(cx, |w, c| build(&clock, w, c)));
+
+    for _ in 0..spec.warmup_frames {
+        clock.advance();
+        window.update(|window, cx| {
+            let f = Frame {
+                clock: &clock,
+                exclude: &exclude,
+                index: clock.frames(),
+                cadence: None,
+            };
+            view.update(cx, |v, cx| {
+                frame(v, &f, window, cx);
+                cx.notify();
+            });
+            window.refresh();
+        });
+        cx.run_until_idle();
+    }
+    cx.run_until_idle();
+
+    let scene_stats = |window: &mut gpui::BenchWindowContext| {
+        window.update(|window, _| SceneStats::from(window.rendered_scene().primitive_counts()))
+    };
+    let check_scene = |window: &mut gpui::BenchWindowContext, stats: &SceneStats, phase: Phase| {
+        if stats.total == 0 {
+            fail(spec, "scene_nonempty", "the scene has no primitives".into());
+        }
+        let cadence = cadence.as_ref().map(|c| c.borrow());
+        let result = window.update(|window, cx| {
+            validate(
+                view.read(cx),
+                &Validation {
+                    stats,
+                    phase,
+                    window,
+                    cx,
+                    cadence: cadence.as_deref(),
+                },
+            )
+        });
+        if let Err(detail) = result {
+            let check = match phase {
+                Phase::Pre => "validate_pre",
+                Phase::Post => "validate_post",
+            };
+            fail(spec, check, detail);
+        }
+    };
+    window.update(|window, _| {
+        let label = format_args!("{}/{}", spec.group, spec.name);
+        window.rendered_scene().report_scene_stats(label);
+    });
+    let pre = scene_stats(&mut window);
+    check_scene(&mut window, &pre, Phase::Pre);
+    let test_mode = is_test_mode(std::env::args());
+
+    exclude.reset();
+    let measured = Cell::new(0u64);
+    cx.bench_renderer(view.clone(), |v, window, cx| {
+        clock.advance();
+        measured.set(measured.get() + 1);
+        let f = Frame {
+            clock: &clock,
+            exclude: &exclude,
+            index: clock.frames(),
+            cadence: cadence.as_ref(),
+        };
+        frame(v, &f, window, cx);
+        cx.notify();
+    });
+
+    // Criterion requires the measurement to run even in test mode.
+    if test_mode {
+        eprintln!("{}/{}: test mode, not recorded", spec.group, spec.name);
+        return;
+    }
+
+    let cadence = cadence.as_ref().map(|c| c.borrow().clone());
+    if let Some(c) = &cadence {
+        if c.ok() == Some(false) {
+            fail(spec, "cadence", cadence_detail(c));
+        }
+    }
+    let post = scene_stats(&mut window);
+    check_scene(&mut window, &post, Phase::Post);
+    let mut checks = vec!["scene_nonempty", "validate_pre", "validate_post"];
+    if cadence.is_some() {
+        checks.push("cadence");
+    }
+    let rec = ScenarioRecord {
+        group: spec.group.to_string(),
+        scenario: spec.name.clone(),
+        frames: measured.get(),
+        excluded_ns: exclude.total().as_nanos(),
+        primitives: post.primitives,
+        cadence,
+        checks,
+        invocations: 1,
+    };
+    if let Err(e) = record(rec) {
+        panic!("{}/{}: cannot write side file: {e}", spec.group, spec.name);
+    }
+    eprintln!("{}", run_marker(spec.group, &spec.name));
+}
+
+fn cadence_detail(c: &Cadence) -> String {
+    format!(
+        "{} pushes over {} frames (ratio {:?}), expected {} per frame +/-{}%",
+        c.pushes(),
+        c.span(),
+        c.ratio(),
+        c.expected_per_frame(),
+        c.tolerance() * 100.
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::check::quads_per_entity;
+
+    #[test]
+    fn scene_stats_from_counts() {
+        let stats = SceneStats::from(PrimitiveCounts {
+            quads: 1,
+            shadows: 2,
+            paths: 3,
+            underlines: 4,
+            monochrome_sprites: 5,
+            subpixel_sprites: 6,
+            polychrome_sprites: 7,
+            surfaces: 8,
+            native_views: 9,
+        });
+        let expect = [
+            ("quads", 1),
+            ("shadows", 2),
+            ("paths", 3),
+            ("underlines", 4),
+            ("monochrome_sprites", 5),
+            ("subpixel_sprites", 6),
+            ("polychrome_sprites", 7),
+            ("surfaces", 8),
+            ("native_views", 9),
+        ];
+        assert_eq!(stats.primitives, BTreeMap::from(expect));
+        assert_eq!(stats.total, 45);
+    }
+
+    fn quads(n: u64) -> SceneStats {
+        SceneStats {
+            primitives: BTreeMap::from([("quads", n)]),
+            total: n,
+        }
+    }
+
+    #[test]
+    fn quads_per_entity_flags_splits() {
+        let err = quads_per_entity(&quads(50_000), 10_000, 2.0).unwrap_err();
+        assert!(err.contains("gpui#1205"), "{err}");
+        assert!(quads_per_entity(&quads(10_000), 10_000, 2.0).is_ok());
+    }
+
+    #[test]
+    fn validate_failure_marks_side_file_and_reports() {
+        let dir = std::env::temp_dir().join(format!("benchkit-view-fail-{}", crate::run_id()));
+        let spec = ScenarioSpec::new("G", "bad");
+        let err = fail_in(Some(&dir), &spec, "validate_post", "too few".into());
+        assert_eq!(
+            err.to_string(),
+            "G/bad: check validate_post failed: too few"
+        );
+        let text = std::fs::read_to_string(dir.join("benchkit/G/bad.json")).unwrap();
+        assert!(
+            text.contains("\"failed\":{\"check\":\"validate_post\""),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn test_mode_follows_criterion() {
+        let mode = |args: &[&str]| is_test_mode(args.iter().map(|a| a.to_string()));
+        assert!(
+            mode(&["demo-abc"]),
+            "cargo test --benches passes no --bench"
+        );
+        assert!(mode(&["demo-abc", "--bench", "--test"]));
+        assert!(mode(&["demo-abc", "--test"]));
+        assert!(!mode(&["demo-abc", "--bench"]));
+        assert!(!mode(&["demo-abc", "--bench", "Demo/"]));
+    }
+
+    #[test]
+    #[should_panic(expected = "contains `/`")]
+    fn spec_rejects_path_separators() {
+        let _ = ScenarioSpec::new("G", "a/b");
+    }
+
+    #[test]
+    fn frame_tick_feeds_only_a_declared_cadence() {
+        let (clock, exclude) = (VirtualClock::new(60), Excluded::new());
+        let cell = RefCell::new(Cadence::new(0.5, 0.25));
+        for index in 0..12 {
+            let f = Frame {
+                clock: &clock,
+                exclude: &exclude,
+                index,
+                cadence: Some(&cell),
+            };
+            f.tick(index / 2);
+        }
+        // Baseline tick 0 at frame 0; ticks 1..=5 at frames 2, 4, ..., 10.
+        assert_eq!((cell.borrow().pushes(), cell.borrow().span()), (4, 8));
+        let none = Frame {
+            clock: &clock,
+            exclude: &exclude,
+            index: 0,
+            cadence: None,
+        };
+        none.tick(9);
+    }
+
+    #[test]
+    fn cadence_declaration_round_trips_through_spec() {
+        let spec = ScenarioSpec::new("G", "n").cadence(0.25, 0.1);
+        assert_eq!(spec.cadence, Some((0.25, 0.1)));
+        assert_eq!(ScenarioSpec::new("G", "n").cadence, None);
+    }
+
+    #[test]
+    fn spec_defaults() {
+        let s = ScenarioSpec::new("G", "n");
+        assert_eq!(
+            (s.frame_hz, s.window, s.warmup_frames),
+            (60, (1280., 720.), 300)
+        );
+    }
+}
